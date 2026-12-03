@@ -1,3 +1,5 @@
+# 这里仅针对ESP32的两块开发板内容进行修改，其他内容均未改动。
+----------------------------------------------------
 # Muse Gadget SDK · Waveshare 1.75C / AI Passport 增强版
 
 这是一个基于 [facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk) 的个人 fork，目标是让 Muse Home Link 固件在 **Waveshare ESP32-S3-Touch-AMOLED-1.75C** 和 **AI Passport（ESP32-C3）** 两块板子上更好用，并补齐中文界面、Qwen 语音播报、HTTPS 配置平台、DIY 图像和 SOCKS5 代理等能力。
