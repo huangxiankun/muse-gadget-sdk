@@ -22,6 +22,8 @@
 | --- | --- |
 | Waveshare ESP32-S3-Touch-AMOLED-1.75C | 466 px 圆形 AMOLED、CST9217 触摸、ES8311 扬声器 + ES7210 双麦、AXP2101 PMU、8 MiB PSRAM、32 MiB Flash；BOOT（GPIO0）按住说话，PWR（GPIO3）短按熄/亮屏、长按约 3 秒软件关机，PMU 另保留约 10 秒硬件断电兜底。 |
 | AI Passport（ESP32-C3） | 低内存适配：缩小 WebSocket 与服务帧缓冲、按可用内部 RAM 收紧控制会话和任务栈，保证 Wi-Fi + TLS + BLE 共存时可稳定启动；内存审计见 [文档](esp32/docs/AI_PASSPORT_MEMORY_AUDIT.zh-CN.md)。 |
+<img width="1080" height="879" alt="387461f49c5b90ad8bb20e7ca268b73d" src="https://github.com/user-attachments/assets/b632a73e-79f7-4fc5-b23f-4680ab4fe8b9" />
+
 
 ### 3. Qwen 语音播报（TTS）
 
@@ -50,6 +52,8 @@
 - 60 秒无已认证操作自动关闭 HTTPS 并撤销会话；未认证请求不能续时。
 - 可配置：界面语言、TTS 开关/模式/模型/音色/endpoint/API Key/分段字数、Wi-Fi、SOCKS5、图像来源与八个动作映射、彩蛋池。
 - API 只返回密码/Key 是否已设置，不回显明文；页面不使用第三方脚本，不持久化浏览器令牌。
+<img width="1080" height="1092" alt="2fb9bf0c42d29b210655138363fd8617" src="https://github.com/user-attachments/assets/3a79ab0d-1d6a-40b9-b4c0-3895694bc105" />
+
 
 ### 6. DIY 图像与动作映射
 
@@ -58,6 +62,10 @@
 - 上传先写临时文件，校验格式和 SHA-256 后原子发布；正在显示的文件不会被删除或覆盖。
 - 损坏或缺失时回退到内置素材；内置八个动作和八个彩蛋，无需上传即可使用。
 - 可配置“额外彩蛋池”，在默认、收音、等待、播报状态随机取图，避免连续重复。
+<img width="1080" height="953" alt="8b20cb08d7c66447da80eaee4376c3ae" src="https://github.com/user-attachments/assets/9944d62d-784f-4197-884b-6d963405373a" />
+<img width="1080" height="953" alt="70ff96e79a36baaf8964209e4513efbf" src="https://github.com/user-attachments/assets/893b1b0a-f961-426e-99c8-70300ee0633a" />
+
+
 
 ### 7. SOCKS5 代理
 
@@ -65,6 +73,8 @@
 - 支持 RFC1929 用户名密码认证；认证失败不会降级为无认证或直连（fail-closed）。
 - 与上游的按网络 `network_proxy` 共存：启用本地 SOCKS5 时优先走它，未启用时使用上游代理路径。
 - TLS/HTTP 传输均通过代理建立；代理密码只写不读。
+<img width="1080" height="953" alt="5dcaa87fa3babbd102f0fea18e9c1df3" src="https://github.com/user-attachments/assets/c078beb8-0e91-4656-9bf4-5c25f477cf24" />
+
 
 ### 8. 稳定性、内存与测试
 
