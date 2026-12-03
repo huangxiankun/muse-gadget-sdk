@@ -1,0 +1,614 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: ESP32 firmware
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# The ESP-IDF release every job builds with: the release tag's commit (the
+# native install in the build jobs) and the espressif/idf:v6.0.3 image's digest
+# (the host tests).
+env:
+  IDF_VERSION: v6.0.3
+  IDF_COMMIT: 76f5dedd9950a3012fee8fb7d5586df21fc67802
+  IDF_IMAGE: espressif/idf
+  IDF_IMAGE_DIGEST: sha256:54278f2c01e6e759502e2f04c9103589c17528923426f4d63193490c7a08f555
+
+# PRs cancel superseded runs; main queues them so a web flasher deploy
+# always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Run on the host before ESP-IDF pulls its large container image.
+      - name: Free disk space (preinstalled Android SDK, ~12 GB)
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          df -h /
+
+      # ThreadSanitizer stops at start ("unexpected memory mapping") under the
+      # runner's default address-space randomization, and the container refuses
+      # setarch -R, so every TSan test would skip (tests/tsan_run.py). The
+      # container shares the runner's kernel: 28 bits is what it expects.
+      - name: Let ThreadSanitizer run (vm.mmap_rnd_bits=28)
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      # Exercise the actual FreeInk router without a board or Arduino runtime.
+      - name: Check out pinned FreeInk host-test source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Free-Ink/freeink-sdk
+          ref: 2c047df7792cedece1191503793f18f5d8f1c695
+          path: freeink-host-source
+          persist-credentials: false
+
+      # The action pulls the image itself with no time limit; a stalled pull
+      # then used up the whole job. Pulled here, pinned, with a limit and retries.
+      - name: Pull the ESP-IDF image
+        run: .github/esp32/pull_idf_image.sh "$IDF_IMAGE" "$IDF_VERSION" "$IDF_IMAGE_DIGEST"
+
+      - name: Run host tests in ESP-IDF
+        uses: espressif/esp-idf-ci-action@9d38657f3d789ca759b2b37aaf5ceffbc42c4f0d # v1
+        env:
+          FREEINK_SOURCE_DIR: ../freeink-host-source
+        with:
+          esp_idf_version: ${{ env.IDF_VERSION }}
+          target: esp32c5
+          path: esp32
+          # CI (true on GitHub's runners) goes into the container too: there a ThreadSanitizer test that can't run
+          # fails instead of skipping (tests/tsan_run.py).
+          extra_docker_args: -e FREEINK_SOURCE_DIR -e CI
+          command: |
+            set -e
+            # test_noise_core links against the host PSA Crypto library;
+            # test_web_flasher runs the web flasher logic in Node.
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends libmbedtls-dev libjpeg-dev pkg-config libssl-dev openssl ffmpeg nodejs procps lsof
+            . "$IDF_PATH/export.sh" > /dev/null
+            # Fetch cJSON from managed_components/ for discovery and pairing.
+            idf.py -B build-host-tests -DSDKCONFIG=build-host-tests/sdkconfig reconfigure
+            # The mirror tests decode its messages with numpy (tools/muse/requirements-mirror.txt).
+            python -m pip install -q "numpy>=1.26"
+            # Registry components for the wake word runner tests (ExecuTorch,
+            # esp-nn, the microfrontend). No apostrophes in this command: the
+            # action wraps it in single quotes.
+            # The action exports IDF_TARGET=esp32c5: override it for this one.
+            IDF_TARGET=esp32s3 idf.py -B build-host-wakeword -DSDKCONFIG=build-host-wakeword/sdkconfig \
+              -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-sensecap-watcher;devices/sdkconfig.muse-wakeword" \
+              reconfigure
+            # One process per test module under the freeze watchdog: a module that hangs is stopped and
+            # reported as STUCK instead of holding the job until its timeout.
+            # A 900 s cap until a module has a typical time (CI keeps none), so a hang ends well inside the job timeout.
+            python tools/stuck_watch.py --cap 900 -- python -m unittest discover -s tests -p "test_*.py" -v
+            cmake -S tests/avatar_webp -B build-host-avatar-webp -G Ninja
+            cmake --build build-host-avatar-webp --parallel 2
+            ctest --test-dir build-host-avatar-webp --output-on-failure
+
+  simulator:
+    name: UI simulator (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            sanitizers: "ON"
+          - name: macOS (Apple silicon)
+            os: macos-latest
+            sanitizers: "OFF"
+          - name: macOS (Intel)
+            os: macos-15-intel
+            sanitizers: "OFF"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Configure
+        run: |
+          cmake -S esp32/simulator -B build/simulator -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DMUSE_SIM_SANITIZERS=${{ matrix.sanitizers }} \
+            -DMUSE_SIM_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build/simulator --parallel
+
+      - name: Test
+        run: ctest --test-dir build/simulator --output-on-failure
+
+      # The Muse Gadgets test apps' protocol code (capabilities, the token proof), on the
+      # desktop JVM and as a macOS executable: the runner has the Android SDK, a JDK and Swift.
+      - name: Test app host tests
+        if: matrix.name == 'macOS (Apple silicon)'
+        run: |
+          android/musegadgetstest/tests/run.sh
+          ios/musegadgetstest/tests/run.sh
+
+  # The build groups: the board list below, a few boards per job.
+  plan:
+    name: Plan board builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.groups.outputs.matrix }}
+      targets: ${{ steps.groups.outputs.targets }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Split the boards into build groups
+        id: groups
+        run: |
+          # Every board CI builds, in build-group order: add new boards at the
+          # end, so the other groups keep their build caches. overlays: the
+          # sdkconfig files after sdkconfig.defaults.
+          python3 .github/esp32/matrix.py > /tmp/matrix.json <<'BOARDS'
+          - board: devkit
+            target: esp32c5
+            overlays: ""
+          - board: echoear-2st
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-ostb-echoear-2st"
+          - board: c6-nopsram
+            target: esp32c6
+            overlays: ";devices/sdkconfig.c6-nopsram"
+          - board: waveshare-c6-lcd-147
+            target: esp32c6
+            overlays: ";devices/sdkconfig.waveshare-c6-lcd-147"
+          - board: c3-oled-042
+            target: esp32c3
+            overlays: ";devices/sdkconfig.c3-oled-042"
+          - board: m5stack-corematrix
+            target: esp32c61
+            overlays: ";devices/sdkconfig.m5stack-corematrix"
+          - board: ideaspark
+            target: esp32
+            overlays: ";devices/sdkconfig.ideaspark"
+          - board: esp32-2432s028
+            target: esp32
+            overlays: ";devices/sdkconfig.esp32-2432s028"
+          - board: sensecap-indicator
+            target: esp32s3
+            overlays: ";devices/sdkconfig.sensecap-indicator"
+          - board: reterminal-e1001
+            target: esp32s3
+            overlays: ";devices/sdkconfig.reterminal-e1001"
+          - board: reterminal-e1002
+            target: esp32s3
+            overlays: ";devices/sdkconfig.reterminal-e1002"
+          - board: reterminal-e1003
+            target: esp32s3
+            overlays: ";devices/sdkconfig.reterminal-e1003"
+          - board: reterminal-sticky
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.reterminal-sticky"
+          - board: reterminal-sticky-power-test
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.reterminal-sticky;devices/sdkconfig.reterminal-sticky-power-test"
+          - board: reterminal-sticky-link
+            target: esp32s3
+            overlays: ";devices/sdkconfig.reterminal-sticky-link"
+          - board: waveshare-s3-epaper-154
+            target: esp32s3
+            overlays: ";devices/sdkconfig.waveshare-s3-epaper-154"
+          - board: waveshare-s3-epaper-154g
+            target: esp32s3
+            overlays: ";devices/sdkconfig.waveshare-s3-epaper-154g"
+          - board: waveshare-s3-lcd-35
+            target: esp32s3
+            overlays: ";devices/sdkconfig.waveshare-s3-lcd-35"
+          - board: home-assistant-voice
+            target: esp32s3
+            overlays: ";devices/sdkconfig.home-assistant-voice"
+          - board: espressif-s3-devkitc-1
+            target: esp32s3
+            overlays: ";devices/sdkconfig.espressif-s3-devkitc-1"
+          - board: seeed-respeaker-lite
+            target: esp32s3
+            overlays: ";devices/sdkconfig.seeed-respeaker-lite"
+          - board: seeed-respeaker-xvf3800
+            target: esp32s3
+            overlays: ";devices/sdkconfig.seeed-respeaker-xvf3800"
+          - board: muse-waveshare-s3-175c
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c"
+          # The board's Muse Gadget profile (tools/muse/board.sh build s3-gadget).
+          - board: muse-waveshare-s3-175c-gadget
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c;devices/sdkconfig.muse-waveshare-s3-175c-gadget"
+          # The same gadget without firmware updates over BLE (SMP off, as the ESP-Mosaico's default).
+          - board: muse-waveshare-s3-175c-gadget-nosmp
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c;devices/sdkconfig.muse-waveshare-s3-175c-gadget;devices/sdkconfig.muse-gadget-nosmp"
+          # Lab and CI images: a BLE gadget profile with the bench overlay (MUSE_BENCH=1).
+          - board: muse-waveshare-s3-175c-bench
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c;devices/sdkconfig.muse-waveshare-s3-175c-gadget;devices/sdkconfig.muse-bench"
+          - board: muse-waveshare-s3-175
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175"
+          - board: muse-waveshare-s3-175c-theme
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c;devices/sdkconfig.muse-ui-theme"
+          # Video from a phone (MUSE_VIDEO=1 tools/muse/board.sh): the decoder and Wi-Fi transport.
+          - board: muse-waveshare-s3-175c-video
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c;devices/sdkconfig.muse-video"
+          - board: muse-waveshare-s3-175c-avatar
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c;devices/sdkconfig.muse-avatar-sync"
+          - board: muse-waveshare-s3-175c-avatar-motion
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c;devices/sdkconfig.muse-avatar-sync;devices/sdkconfig.muse-avatar-animations"
+          - board: muse-waveshare-s3-185b
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-185b"
+          - board: muse-waveshare-s3-185c
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-185c"
+          - board: muse-waveshare-s3-143
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-143"
+          - board: muse-lilygo-s3-amoled-175
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-lilygo-s3-amoled-175"
+          - board: muse-waveshare-s3-146
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-146"
+          - board: muse-waveshare-s3-lcd7
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-lcd7"
+          - board: muse-waveshare-s3-lcd128
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-lcd128"
+          - board: muse-waveshare-s3-lcd349
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-lcd349"
+          - board: muse-spotpear-esp32-ai-128
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-spotpear-esp32-ai-128"
+          - board: muse-waveshare-s3-216
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-216"
+          - board: muse-waveshare-s3-206
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-206"
+          - board: muse-waveshare-s3-143c
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-143c"
+          - board: muse-waveshare-p4-lcd35
+            target: esp32p4
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-p4-lcd35"
+          - board: muse-waveshare-p4-lcd35-camera
+            target: esp32p4
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-p4-lcd35;devices/sdkconfig.muse-waveshare-p4-lcd35-camera"
+          - board: muse-aipi-voice-note-toggle
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-aipi;devices/sdkconfig.muse-voice-note-toggle"
+          - board: muse-aipi
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-aipi"
+          - board: muse-atk-dnesp32s3-box
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-atk-dnesp32s3-box"
+          - board: muse-atk-dnesp32s3-box2
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-atk-dnesp32s3-box2"
+          - board: muse-waveshare-c6-18
+            target: esp32c6
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-c6-18"
+          # The C6's BLE-only gadget (tools/muse/board.sh build c6ble).
+          - board: muse-waveshare-c6-18-ble
+            target: esp32c6
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-c6-18;devices/sdkconfig.muse-waveshare-c6-18-ble"
+          - board: muse-waveshare-s3-18
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-18"
+          - board: muse-waveshare-c6-206
+            target: esp32c6
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-c6-206"
+          - board: muse-sensecap-watcher
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-sensecap-watcher"
+          # The board's Muse Gadget profile (tools/muse/board.sh build watcher-gadget).
+          - board: muse-sensecap-watcher-gadget
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-sensecap-watcher;devices/sdkconfig.muse-sensecap-watcher-gadget"
+          - board: muse-watcher-power-test
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-sensecap-watcher;devices/sdkconfig.muse-watcher-power-test"
+          # The opt-in "Hey Muse" wake word (not on the web flasher).
+          - board: muse-sensecap-watcher-wakeword
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-sensecap-watcher;devices/sdkconfig.muse-wakeword"
+          - board: muse-waveshare-s3-175c-power-test
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c;devices/sdkconfig.muse-waveshare-s3-175c-power-test"
+          - board: muse-waveshare-s3-216-power-test
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-216;devices/sdkconfig.muse-waveshare-s3-216-power-test"
+          - board: muse-aipi-power-test
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-aipi;devices/sdkconfig.muse-aipi-power-test"
+          - board: muse-m5stack-cardputer-adv
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-cardputer-adv"
+          - board: muse-m5stack-atoms3
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-atoms3"
+          - board: muse-espressif-box-3
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-espressif-box-3"
+          - board: muse-m5stack-sticks3
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-sticks3"
+          - board: muse-crowpanel-advance-43
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-crowpanel-advance-43"
+          - board: muse-m5stack-stopwatch
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stopwatch"
+          - board: muse-m5stack-stopwatch-video
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stopwatch;devices/sdkconfig.muse-video"
+          # Video and UI streams over BLE (tools/muse/board.sh build stopwatch-video / watcher-video),
+          # HID beside them (MUSE_HID=1), and a BLE gadget without the offline clip queue.
+          - board: muse-m5stack-stopwatch-video-ble
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stopwatch;devices/sdkconfig.muse-video-ble;devices/sdkconfig.muse-m5stack-stopwatch-video-ble"
+          - board: muse-sensecap-watcher-video-ble
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-sensecap-watcher;devices/sdkconfig.muse-sensecap-watcher-gadget;devices/sdkconfig.muse-video-ble;devices/sdkconfig.muse-sensecap-watcher-video-ble"
+          - board: muse-m5stack-stopwatch-video-ble-hid
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stopwatch;devices/sdkconfig.muse-video-ble;devices/sdkconfig.muse-m5stack-stopwatch-video-ble;devices/sdkconfig.muse-hid"
+          - board: muse-waveshare-s3-175c-no-queue
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c;devices/sdkconfig.muse-waveshare-s3-175c-gadget;devices/sdkconfig.muse-ble-no-queue"
+          - board: muse-m5stack-triviapod
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-triviapod"
+          - board: muse-m5stack-stopwatch-apps
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stopwatch;devices/sdkconfig.muse-apps"
+          - board: muse-seeed-xiao-s3-147
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-xiao-s3-147"
+          - board: muse-m5stack-cores3
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-cores3"
+          - board: muse-m5stack-cores3lite
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-cores3lite"
+          - board: muse-guition-jc3248w535
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-guition-jc3248w535"
+          - board: muse-m5stack-stickc-plus2
+            target: esp32
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stickc-plus2"
+          - board: muse-m5stack-core2
+            target: esp32
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-core2"
+          - board: muse-fnk0104b
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-fnk0104b"
+          - board: muse-vn-s3-183
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-vn-s3-183"
+          - board: muse-ai-passport
+            target: esp32c3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-ai-passport"
+          - board: muse-deotaland-rorolee
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-deotaland-rorolee"
+          - board: muse-viewe-smartring-plus
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-viewe-smartring-plus"
+          - board: muse-waveshare-s3-lcd19
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-lcd19"
+          - board: muse-waveshare-s3-lcd-35
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-lcd-35"
+          - board: muse-dfrobot-unihiker-k10
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-dfrobot-unihiker-k10"
+          BOARDS
+          echo "matrix=$(cat /tmp/matrix.json)" >> "$GITHUB_OUTPUT"
+          targets=$(jq -r '[.include[].boards[].target] | unique | join(",")' /tmp/matrix.json)
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          jq -r '.include[] | "\(.group): \(.names)"' /tmp/matrix.json
+
+  # Each job builds its group's boards in turn on one ESP-IDF setup: a native
+  # install of the release (the image's version and tools), restored from the
+  # Actions cache, so no job pulls the multi-GB image. ccache keeps each group's
+  # objects from the last push to main.
+  build:
+    name: Build ${{ matrix.group }} (${{ matrix.names }})
+    needs: plan
+    runs-on: ubuntu-latest
+    # A cold build takes about 4 minutes a board. Each board's build has its
+    # own limit (BUILD_TIMEOUT_S), and the job's covers three of them plus setup.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: esp32
+    env:
+      IDF_PATH: /home/runner/esp-idf
+      IDF_TOOLS_PATH: /home/runner/.espressif
+      IDF_CCACHE_ENABLE: "1"
+      # No CCACHE_BASEDIR: it would make the project's paths relative, and
+      # ESP-IDF's -fmacro-prefix-map would no longer apply to __FILE__. The
+      # runner's paths are fixed, so the cache hits anyway.
+      CCACHE_DIR: /home/runner/.ccache
+      # Each push to main saves 26 of these (about 150 MB each) and one
+      # ESP-IDF install (about 2 GB). Over the repository's cache limit GitHub
+      # evicts the least recently used entries first; every build job restores
+      # the ESP-IDF install, so older pushes' ccache entries go before it.
+      CCACHE_MAXSIZE: 250M
+      BUILD_TIMEOUT_S: "900"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install build prerequisites
+        run: |
+          # ESP-IDF's Linux prerequisites that the runner image may not have.
+          timeout 300 sudo apt-get update -qq
+          timeout 300 sudo apt-get install -y -qq --no-install-recommends ccache flex bison gperf ninja-build > /dev/null
+
+      - name: Cache keys
+        id: keys
+        env:
+          TARGETS: ${{ needs.plan.outputs.targets }}
+        run: |
+          py=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+          targets=$TARGETS   # a cache key can't hold commas
+          echo "idf=esp-idf-$IDF_VERSION-${IDF_COMMIT::12}-${{ runner.os }}-${{ runner.arch }}-$ImageOS-py$py-${targets//,/-}-${{ hashFiles('.github/esp32/setup_idf.sh') }}" >> "$GITHUB_OUTPUT"
+          echo "ccache=ccache-esp32-$IDF_VERSION-${{ matrix.group }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore ESP-IDF
+        id: idf
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/esp-idf
+            /home/runner/.espressif
+          key: ${{ steps.keys.outputs.idf }}
+
+      - name: Set up ESP-IDF
+        env:
+          TARGETS: ${{ needs.plan.outputs.targets }}
+        run: ../.github/esp32/setup_idf.sh "$IDF_VERSION" "$IDF_COMMIT" "$TARGETS"
+
+      # Only pushes to main save the install, as with ccache below, and only
+      # one group's job (they all install the same).
+      - name: Save ESP-IDF
+        if: github.event_name == 'push' && matrix.group == 'g01' && steps.idf.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/esp-idf
+            /home/runner/.espressif
+          key: ${{ steps.keys.outputs.idf }}
+
+      # Pull requests start from main's objects. A push to main builds from
+      # scratch, so the firmware main publishes never reuses an earlier build's
+      # objects; it saves them for the pull requests after it.
+      - name: Restore ccache
+        if: github.event_name != 'push'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.ccache
+          key: ${{ steps.keys.outputs.ccache }}-${{ github.sha }}
+          restore-keys: ${{ steps.keys.outputs.ccache }}-
+
+      # The build fails if the app no longer fits its partition.
+      - name: Build
+        env:
+          BOARDS: ${{ toJSON(matrix.boards) }}
+        run: |
+          . "$IDF_PATH/export.sh" > /dev/null
+          ccache -z > /dev/null
+          ../.github/esp32/build_group.sh
+
+      - name: Save ccache
+        if: always() && github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.ccache
+          key: ${{ steps.keys.outputs.ccache }}-${{ github.sha }}
+
+      # Boards listed in web-flasher/boards.json also go on the web flasher.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware-${{ matrix.group }}
+          path: esp32/out/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The web flasher: a page on GitHub Pages that flashes the boards in
+  # web-flasher/boards.json from Chrome or Edge over Web Serial (ESP Web Tools).
+  # PRs assemble it to check it; pushes to main deploy it.
+  web-flasher:
+    name: Assemble web flasher
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: firmware-*
+          path: site/firmware
+          merge-multiple: true
+
+      # A listed board that the build matrix doesn't build has no manifest.
+      - name: Add page
+        run: |
+          for board in $(jq -r '.[].board' web-flasher/boards.json); do
+            [ -f "site/firmware/$board/manifest.json" ] || {
+              echo "::error::$board is in web-flasher/boards.json but not in the build matrix"
+              exit 1
+            }
+          done
+          cp web-flasher/index.html web-flasher/*.js web-flasher/boards.json site/
+          echo "{\"commit\": \"$GITHUB_SHA\"}" > site/build.json
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy-web-flasher:
+    name: Deploy web flasher
+    needs: web-flasher
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

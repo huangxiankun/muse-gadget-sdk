@@ -1,0 +1,12 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# SPDX-License-Identifier: Apache-2.0
+# Keep factory NVS, card identity, recordings and occupied lower-flash ranges intact.
+# The table is at 0x8000, matching the factory layout; the app starts at
+# 0x420000 so the factory program and recordings below it stay untouched.
+# Name,    Type, SubType, Offset,   Size,    Flags
+nvs,       data, nvs,     0x3E0000, 0xC000,
+otadata,   data, ota,     0x3EC000, 0x2000,
+phy_init,  data, phy,     0x3EE000, 0x1000,
+ota_0,     app,  ota_0,   0x420000, 0x3C0000,
+prod_data, data, 0x40,    0x7E0000, 0x1000,
+prod_bak,  data, 0x41,    0x7E1000, 0x1000,
