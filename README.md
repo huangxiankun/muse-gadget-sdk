@@ -5,6 +5,9 @@
 这是一个基于 [facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk) 的个人 fork，目标是让 Muse Home Link 固件在 **Waveshare ESP32-S3-Touch-AMOLED-1.75C** 和 **AI Passport（ESP32-C3）** 两块板子上更好用，并补齐中文界面、Qwen 语音播报、HTTPS 配置平台、DIY 图像和 SOCKS5 代理等能力。
 
 上游的 Muse 配对、Noise 加密会话、BLE、Wi-Fi、OTA、Gadget API 等基础能力全部保留；本仓库只在此基础上增加下列功能。
+<img width="947" height="804" alt="image" src="https://github.com/user-attachments/assets/dcb4f37c-aa20-4b2c-b6b3-48227c73d544" />
+
+
 
 > 免责声明：刷写自定义固件可能损坏设备或失去保修，请自行评估风险。默认自签证书的配置平台只适合可信局域网，不要把设备端口转发到公网。
 
